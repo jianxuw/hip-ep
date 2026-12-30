@@ -21,7 +21,11 @@
 //     or expand_shape), stamps `hipdnn.abi_shape` / `hipdnn.abi_groups` so the
 //     HIP->LLVM lowering issues the output-allocator callback at the returned
 //     graph rank rather than the internal compute rank (see
-//     stampAbiReshapeAttrs).
+//     stampAbiReshapeAttrs),
+//   - when the returned view chain passes through a `memref.reshape`, keeps
+//     the compute buffer internal and copies the returned view into an output
+//     allocated at the returned shape (phase 3): a reshape computes its
+//     result extents at runtime, which the abi attrs cannot describe.
 //
 // How outputs are found. Rather than listing every view op by hand, the pass
 // asks `BufferViewFlowAnalysis` one question per alloc: does any value derived
@@ -223,6 +227,31 @@ static bool expandAbiCoversReturn(memref::AllocOp allocOp, Value retVal) {
                                   return externalType.isDynamicDim(dim);
                                 }) > 1;
                        });
+}
+
+/// True when the view chain from \p retVal back to \p root passes through a
+/// memref.reshape. Casts, collapse/expand shapes and subviews are transparent;
+/// any other op ends the walk. A reshape computes its result extents at
+/// runtime from its shape operand, which the collapse/expand abi_groups ABI
+/// cannot describe, so an output returned through a reshape must not be
+/// allocated at the internal compute shape.
+static bool chainContainsReshape(Value root, Value retVal) {
+  Value cur = retVal;
+  while (cur != root) {
+    Operation *def = cur.getDefiningOp();
+    if (!def)
+      return false;
+    if (isa<memref::ReshapeOp>(def))
+      return true;
+    if (isa<memref::CastOp, memref::CollapseShapeOp, memref::ExpandShapeOp,
+            memref::SubViewOp>(def) &&
+        def->getNumOperands() >= 1) {
+      cur = def->getOperand(0);
+      continue;
+    }
+    return false;
+  }
+  return false;
 }
 
 /// A rank-increasing expand can split one internal dynamic dimension into
@@ -429,6 +458,15 @@ struct UseOutputAllocatorPass
 
       AllocOutputOp allocOutput;
       if (!replacement) {
+        // A memref.reshape in the returned view chain computes the returned
+        // extents at runtime from its shape operand; the collapse/expand
+        // abi_groups ABI cannot describe those sizes, and stamping nothing
+        // would issue the output-allocator callback at the internal
+        // pre-reshape shape. Keep the compute buffer internal (it is pooled
+        // like any temporary) and let phase 3 copy the returned view into an
+        // output allocated at the returned shape.
+        if (retVal && chainContainsReshape(allocOp.getResult(), retVal))
+          continue;
         auto retType =
             retVal ? dyn_cast<MemRefType>(retVal.getType()) : MemRefType();
         if (retType && retType.getRank() > allocOp.getType().getRank() &&
@@ -461,9 +499,12 @@ struct UseOutputAllocatorPass
       allocOp.erase();
     }
 
-    // Phase 3 -- pass-through outputs. A returned input (or a view of one)
-    // never went through memref.alloc, so phase 2 did not allocate it. Copy it
-    // into an EP-owned buffer so the output-allocator callback still runs.
+    // Phase 3 -- pass-through outputs. A returned value whose buffer is not an
+    // `hip.alloc_output` -- a returned input (or a view of one), or a view of
+    // an internal compute buffer phase 2 kept (a memref.reshape chain, or a
+    // rank-increasing view the abi attrs cannot describe) -- is copied into an
+    // EP-owned buffer allocated at the returned shape, so the output-allocator
+    // callback still runs with the right shape.
     if (returnOp)
       for (int64_t outIdx = 0;
            outIdx < static_cast<int64_t>(returnOp.getNumOperands()); ++outIdx)

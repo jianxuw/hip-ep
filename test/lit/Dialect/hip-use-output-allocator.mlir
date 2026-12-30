@@ -478,3 +478,43 @@ func.func @reshape_rank_increase(%ctx: !hip.context, %n: index,
       : (memref<?x4xf32>, memref<3xi64>) -> memref<?x?x4xf32>
   return %ret : memref<?x?x4xf32>
 }
+
+// --- Rank-reducing memref.reshape: the internal rank-4 buffer is returned as
+//     rank-2. The reshape computes the returned extents at runtime from its
+//     shape operand, so the compute buffer stays internal and the returned
+//     view is copied into a rank-2 hip.alloc_output -- the output-allocator
+//     callback reports the returned shape, not the pre-reshape internal
+//     shape. ---
+// CHECK-LABEL: func.func @reshape_rank_reduce
+// CHECK:         %[[DATA:.*]] = memref.alloc(%{{.*}}, %{{.*}}) : memref<1x8x?x?xf32>
+// CHECK:         %[[VIEW:.*]] = memref.reshape %[[DATA]](%{{.*}})
+// CHECK:         %[[D0:.*]] = memref.dim %[[VIEW]], %c0
+// CHECK:         %[[OUT:.*]] = hip.alloc_output(%{{.*}}, %[[D0]]) {out_idx = 0 : i64} : memref<?x4xf32>
+// CHECK:         memref.copy %[[VIEW]], %[[OUT]]
+// CHECK:         return %[[OUT]]
+func.func @reshape_rank_reduce(%ctx: !hip.context, %h: index, %w: index,
+                               %shape: memref<2xi64>) -> memref<?x4xf32> {
+  %data = memref.alloc(%h, %w) : memref<1x8x?x?xf32>
+  %ret = memref.reshape %data(%shape)
+      : (memref<1x8x?x?xf32>, memref<2xi64>) -> memref<?x4xf32>
+  return %ret : memref<?x4xf32>
+}
+
+// --- Rank-preserving memref.reshape with a runtime extent split: [?x16]
+//     viewed as [?x?]. Same copy path -- the callback must report the
+//     returned extents, not the internal ones. ---
+// CHECK-LABEL: func.func @reshape_rank_preserve
+// CHECK:         %[[DATA:.*]] = memref.alloc(%{{.*}}) : memref<?x16xf32>
+// CHECK:         %[[VIEW:.*]] = memref.reshape %[[DATA]](%{{.*}})
+// CHECK:         %[[D0:.*]] = memref.dim %[[VIEW]], %c0
+// CHECK:         %[[D1:.*]] = memref.dim %[[VIEW]], %c1
+// CHECK:         %[[OUT:.*]] = hip.alloc_output(%{{.*}}, %[[D0]], %[[D1]]) {out_idx = 0 : i64} : memref<?x?xf32>
+// CHECK:         memref.copy %[[VIEW]], %[[OUT]]
+// CHECK:         return %[[OUT]]
+func.func @reshape_rank_preserve(%ctx: !hip.context, %n: index,
+                                 %shape: memref<2xi64>) -> memref<?x?xf32> {
+  %data = memref.alloc(%n) : memref<?x16xf32>
+  %ret = memref.reshape %data(%shape)
+      : (memref<?x16xf32>, memref<2xi64>) -> memref<?x?xf32>
+  return %ret : memref<?x?xf32>
+}
